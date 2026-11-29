@@ -3609,3 +3609,58 @@ def test_local_convert_negative_indices():
     # TODO: If Subtensor decides to raise on make_node, this test can be removed
     rewritten_out = rewrite_graph(x[:, :, -2])
     assert equal_computations([rewritten_out], [x[:, :, -2]])
+
+
+@pytest.mark.parametrize(
+    "writes, fill, rewritten",
+    [
+        # the two halves of the columns, in either order, as sets or increments
+        ([("inc", slice(None, 3)), ("inc", slice(3, None))], 0.0, True),
+        ([("set", slice(3, None)), ("inc", slice(0, 3))], 0.0, True),
+        (
+            [("set", slice(4, 7)), ("set", slice(None, 4)), ("set", slice(-3, None))],
+            2.0,
+            True,
+        ),
+        # a gap, an overlap, an increment of a fill that isn't zero
+        ([("inc", slice(None, 3)), ("inc", slice(4, None))], 0.0, False),
+        ([("inc", slice(None, 4)), ("inc", slice(3, None))], 0.0, False),
+        ([("inc", slice(None, 3)), ("set", slice(3, None))], 2.0, False),
+    ],
+)
+def test_local_overwritten_alloc_to_empty(writes, fill, rewritten):
+    from pytensor.tensor.basic import AllocEmpty
+    from pytensor.tensor.rewriting.subtensor import local_overwritten_alloc_to_empty
+
+    ys = [pt.dmatrix(f"y{k}") for k in range(len(writes))]
+    out = pt.alloc(fill, 5, 10)
+    for (kind, cols), y in zip(writes, ys, strict=True):
+        part = out[:, cols]
+        out = part.set(y) if kind == "set" else part.inc(y)
+    result = utt.RewriteTester(
+        ys, [out], include=None, custom_rewrite=local_overwritten_alloc_to_empty
+    )
+    ops = [type(node.op) for node in result.rewr_fg.apply_nodes]
+    assert (AllocEmpty in ops) == rewritten
+    assert (Alloc in ops) != rewritten
+    rng = np.random.default_rng(0)
+    widths = [len(range(10)[cols]) for _, cols in writes]
+    result.assert_eval(*(rng.normal(size=(5, w)) for w in widths))
+
+
+def test_local_overwritten_alloc_to_empty_needs_static_bounds():
+    from pytensor.tensor.rewriting.subtensor import local_overwritten_alloc_to_empty
+
+    a, b, k = pt.dmatrix("a"), pt.dmatrix("b"), pt.lscalar("k")
+    out = pt.zeros((5, 10))[:, :k].inc(a)[:, k:].inc(b)
+    result = utt.RewriteTester(
+        [a, b, k], [out], include=None, custom_rewrite=local_overwritten_alloc_to_empty
+    )
+    result.assert_graph(out)
+    # another reader of the partly written buffer keeps the fill
+    half = pt.zeros((5, 10))[:, :3].inc(a)
+    outs = [half[:, 3:].inc(b), half.sum()]
+    result = utt.RewriteTester(
+        [a, b], outs, include=None, custom_rewrite=local_overwritten_alloc_to_empty
+    )
+    result.assert_graph(*outs)

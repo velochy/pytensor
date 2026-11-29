@@ -21,6 +21,7 @@ from pytensor.scalar import Add, ScalarConstant, ScalarMinimum, Sub
 from pytensor.scalar import constant as scalar_constant
 from pytensor.tensor.basic import (
     Alloc,
+    AllocEmpty,
     ARange,
     ExtractDiag,
     Join,
@@ -2246,6 +2247,103 @@ def local_incsubtensor_of_zeros_to_setsubtensor(fgraph, node):
                 destroyhandler_tolerate_aliased=node.op.destroyhandler_tolerate_aliased,
             )(*node.inputs)
         ]
+
+
+@node_rewriter([IncSubtensor])
+def local_overwritten_alloc_to_empty(fgraph, node):
+    """An `Alloc` that writes into slices cover exactly once doesn't need its fill.
+
+    set_subtensor(set_subtensor(zeros(n, m)[:, :k], a)[:, k:], b)
+        -> set_subtensor(set_subtensor(empty(n, m)[:, :k], a)[:, k:], b)
+
+    That is the gradient of a matrix whose column blocks are read separately. The
+    slices are along one axis, with constant bounds; increments count where the fill is
+    zero.
+    """
+    out = node.outputs[0]
+    if any(
+        client != "output" and i == 0 and isinstance(client.op, IncSubtensor)
+        for client, i in fgraph.clients[out]
+    ):
+        # not the last write
+        return None
+    chain = [node]
+    base = node.inputs[0]
+    while base.owner is not None and len(fgraph.clients[base]) == 1:
+        if isinstance(base.owner.op, IncSubtensor):
+            chain.append(base.owner)
+            base = base.owner.inputs[0]
+        else:
+            break
+    if not (
+        base.owner is not None
+        and isinstance(base.owner.op, Alloc)
+        and len(fgraph.clients[base]) == 1
+    ):
+        return None
+    fill, *shape = base.owner.inputs
+    if not all(n.op.set_instead_of_inc for n in chain):
+        try:
+            zero = get_underlying_scalar_constant_value(fill, elemwise=False) == 0
+        except NotScalarConstantError:
+            zero = False
+        if not zero:
+            return None
+
+    static_shape = base.type.shape
+    axis = None
+    spans = []
+    for n in chain:
+        idxs = indices_from_subtensor(n.inputs[2:], n.op.idx_list)
+        span = None
+        for a, idx in enumerate(idxs):
+            length = static_shape[a]
+            if not isinstance(idx, slice) or length is None:
+                return None
+            bounds = []
+            for bound in (idx.start, idx.stop, idx.step):
+                if bound is not None and not isinstance(bound, Constant):
+                    return None
+                bounds.append(None if bound is None else int(bound.data))
+            start, stop, step = slice(*bounds).indices(length)
+            if step != 1:
+                return None
+            if (start, stop) != (0, length):
+                if span is not None or axis not in (None, a):
+                    return None
+                axis, span = a, (start, stop)
+        spans.append(span)
+    if axis is None:
+        return None
+    length = static_shape[axis]
+    spans = sorted((0, length) if span is None else span for span in spans)
+    covered = 0
+    for start, stop in spans:
+        if start != covered or stop <= start:
+            return None
+        covered = stop
+    if covered != length:
+        return None
+
+    new_out = AllocEmpty(base.type.dtype)(*shape)
+    for n in reversed(chain):
+        new_out = IncSubtensor(
+            n.op.idx_list,
+            n.op.inplace,
+            set_instead_of_inc=True,
+            destroyhandler_tolerate_aliased=n.op.destroyhandler_tolerate_aliased,
+        )(new_out, *n.inputs[1:])
+    copy_stack_trace(out, new_out)
+    return [new_out]
+
+
+# for the LLVM backend for now
+compile.optdb["specialize"].register(
+    "local_overwritten_alloc_to_empty",
+    local_overwritten_alloc_to_empty,
+    "llvm",
+    use_db_name_as_tag=False,
+)
 
 
 @register_canonicalize("local_setsubtensor_of_allocs")
