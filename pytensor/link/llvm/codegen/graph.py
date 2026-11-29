@@ -416,6 +416,13 @@ def _emit_steps(
     written: set[ValueId] = set()
     release_after = release_after or {}
     owned: dict[ValueId, Slot] = {}  # slots whose owner is a runtime buffer
+    # The owner fields of all slots that were ever in `owned`, for a failing step to
+    # release what is held: the fields of slots released earlier are null by then. A
+    # list of the held slots at every step instead would make the code grow with the
+    # square of the number of steps.
+    n_results = sum(len(step.outputs) for step in steps)
+    owner_fields = b.alloca(ir.Type.array(ir.ptr, max(n_results, 1)))
+    n_owned = 0
     layouts: dict[ValueId, Layout] = {}  # of what the steps produced
     if profile is not None:
         cells = linked(cg, profile)
@@ -531,6 +538,11 @@ def _emit_steps(
                     slot = Slot.alloca(b, ndim)
                     if not in_scratch:
                         owned[value_id] = slot
+                        b.store(
+                            slot.field(b, Slot.OWNER),
+                            b.gep(ir.ptr, owner_fields, n_owned),
+                        )
+                        n_owned += 1
                 args.append(slot.pointer)
                 slot_reads.append(_SlotRead(value_id, slot, output, in_scratch))
 
@@ -548,8 +560,13 @@ def _emit_steps(
         failed = b.ne(rc, 0)
         with b.if_(failed):
             b.rt_error_context(ctx, " ".join(step.description.split())[:200])
-            for slot in owned.values():
-                slot.release(b, ctx)
+            if len(owned) <= 2:
+                for slot in owned.values():
+                    slot.release(b, ctx)
+            else:
+                with b.loop(n_owned) as k:
+                    field = b.load(ir.ptr, b.gep(ir.ptr, owner_fields, k))
+                    b.rt_decref(ctx, b.load(ir.ptr, field))
             b.ret(rc)
 
         for value_id, pointer, scalar_ir_type in scalar_reads:
@@ -574,6 +591,7 @@ def _emit_steps(
             slot = owned.pop(value_id, None)
             if slot is not None:
                 slot.release(b, ctx)
+                b.store(b.null(), slot.field(b, Slot.OWNER))
     return written, list(owned.values())
 
 

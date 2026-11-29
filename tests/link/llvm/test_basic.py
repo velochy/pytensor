@@ -398,3 +398,20 @@ def test_scalar_graph_input():
     out = x * tensor_from_scalar(s * 2)
     f = pytensor.function([s, x], out, mode=LLVM)
     np.testing.assert_allclose(f(1.5, np.arange(3.0)), np.arange(3.0) * 3)
+
+
+def test_program_size_is_linear_in_the_steps():
+    # A failing step releases the buffers held then: through one table of them, not a
+    # list at every step, which grew with the square of the number of steps.
+    def releases(n):
+        x = pt.matrix("x")
+        parts = [pt.dot(x, x.T * (k + 1.0)) for k in range(n)]
+        f = pytensor.function([x], pt.add(*parts).sum(), mode=LLVM)
+        np.testing.assert_allclose(
+            f(np.eye(3)), sum(k + 1.0 for k in range(n)) * 3, rtol=1e-12
+        )
+        program = f.maker.linker.stats.modules[-1]
+        assert program.description == "program"
+        return program.compiled.ir.count("@ptl_rt_buffer_decref(")
+
+    assert releases(40) < 6 * releases(10)

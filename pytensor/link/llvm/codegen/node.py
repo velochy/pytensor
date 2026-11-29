@@ -99,7 +99,8 @@ def node_function(
     scratch_outputs: Collection[int] = frozenset(),
     parallel: bool | None = None,
 ) -> NodeFunction:
-    """Build the LLVM function of `node` in `unit`, always inlined: its parameters from
+    """Build the LLVM function of `node` in `unit`, inlined into its caller unless the
+    unit says otherwise (`KernelModule.inline_nodes`): its parameters from
     `signature` (`node_signature` for `implementation`), its body written by
     `implementation`.
 
@@ -113,7 +114,7 @@ def node_function(
         name,
         param_types(signature),
         ir.i32,
-        inline=ir.Inline.Always,
+        inline=ir.Inline.Always if unit.inline_nodes else ir.Inline.Never,
         debug_name=_debug_name(node),
     )
     b = function.builder()

@@ -66,6 +66,10 @@ class KernelModule:
     #: may its code run work on the runtime's thread pool (a parallel loop, a kernel
     #: that does)?
     uses_pool: bool = False
+    #: are the functions of its graph's nodes inlined into the graph's function? Not
+    #: in a program: its function would be one function as long as the graph, which
+    #: LLVM takes more than proportionally long to optimize.
+    inline_nodes: bool = True
     #: the exception classes of its error codes beyond the fixed kinds: one table for
     #: every module of a program (built in `program._build`)
     exceptions: ExceptionTable = field(default_factory=ExceptionTable)

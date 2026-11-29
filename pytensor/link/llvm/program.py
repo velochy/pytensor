@@ -699,6 +699,8 @@ def _build(planner: Planner, planned: PlannedGraph, ins, contiguous, outs) -> Pr
         if isinstance(step.implementation, OwnModule)
     }
     unit = KernelModule.new("program", opts.codegen, planner.graph, exceptions)
+    # one function as long as the graph takes LLVM more than proportionally long
+    unit.inline_nodes = False
     unit.own_modules = modules
     profile = np.zeros(PROFILE_ITEMS + len(steps), dtype=np.uint64)
     # (returned outputs are handed over in any layout)
