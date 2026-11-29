@@ -3664,3 +3664,65 @@ def test_local_overwritten_alloc_to_empty_needs_static_bounds():
         [a, b], outs, include=None, custom_rewrite=local_overwritten_alloc_to_empty
     )
     result.assert_graph(*outs)
+
+
+def test_local_overwritten_alloc_to_empty_shared_alloc():
+    # equal Allocs are merged into one: each chain of writes gets its own empty buffer
+    from pytensor.tensor.basic import AllocEmpty
+    from pytensor.tensor.rewriting.subtensor import local_overwritten_alloc_to_empty
+
+    a, b = pt.dmatrix("a"), pt.dmatrix("b")
+    zeros = pt.zeros((5, 10))
+    outs = [zeros[:, :3].inc(a)[:, 3:].inc(b), zeros[:, :7].inc(b)[:, 7:].inc(a)]
+    result = utt.RewriteTester(
+        [a, b], outs, include=None, custom_rewrite=local_overwritten_alloc_to_empty
+    )
+    ops = [type(node.op) for node in result.rewr_fg.apply_nodes]
+    assert ops.count(AllocEmpty) == 2 and Alloc not in ops
+    rng = np.random.default_rng(0)
+    result.assert_eval(rng.normal(size=(5, 3)), rng.normal(size=(5, 7)))
+
+
+def test_local_dot_of_written_blocks():
+    from pytensor.tensor.rewriting.subtensor import local_dot_of_written_blocks
+
+    rng = np.random.default_rng(0)
+    g1, g2 = pt.tensor("g1", shape=(6, 2)), pt.tensor("g2", shape=(6, 1))
+    w = pt.tensor("w", shape=(8, 3))
+    values = [rng.normal(size=(6, 2)), rng.normal(size=(6, 1)), rng.normal(size=(8, 3))]
+
+    def tester(out, inputs=(g1, g2, w)):
+        return utt.RewriteTester(
+            list(inputs),
+            [out],
+            include=None,
+            custom_rewrite=local_dot_of_written_blocks,
+        )
+
+    # the left operand's columns, the axis the product sums over
+    padded = pt.zeros((6, 8))[:, 1:3].inc(g1)[:, 5:6].inc(g2)
+    result = tester(pt.dot(padded, w))
+    result.assert_graph(pt.dot(g2, w[5:6]) + pt.dot(g1, w[1:3]))
+    result.assert_eval(*values)
+    # overlapping blocks add up
+    result = tester(pt.dot(pt.zeros((6, 8))[:, 1:3].inc(g1)[:, 2:3].inc(g2), w))
+    result.assert_graph(pt.dot(g2, w[2:3]) + pt.dot(g1, w[1:3]))
+    result.assert_eval(*values)
+    # the right operand's rows
+    h = pt.tensor("h", shape=(2, 4))
+    left = pt.tensor("left", shape=(5, 8))
+    out = pt.dot(left, pt.zeros((8, 4))[3:5].inc(h))
+    result = tester(out, inputs=(left, h))
+    result.assert_graph(pt.dot(left[:, 3:5], h))
+    result.assert_eval(rng.normal(size=(5, 8)), rng.normal(size=(2, 4)))
+    # not: rows of the left operand, a set, a fill that isn't zero, a broadcast y
+    for out in [
+        pt.dot(pt.zeros((6, 8))[1:3].inc(pt.tensor("r", shape=(2, 8))), w),
+        pt.dot(pt.zeros((6, 8))[:, 1:3].set(g1), w),
+        pt.dot(pt.ones((6, 8))[:, 1:3].inc(g1), w),
+        pt.dot(pt.zeros((6, 8))[:, 1:3].inc(g2), w),
+    ]:
+        from pytensor.graph.traversal import graph_inputs
+
+        inputs = [v for v in graph_inputs([out]) if not isinstance(v, Constant)]
+        tester(out, inputs=inputs).assert_graph(out)

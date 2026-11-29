@@ -40,13 +40,16 @@ from pytensor.tensor.basic import (
     switch,
 )
 from pytensor.tensor.basic import constant as tensor_constant
+from pytensor.tensor.blas import Dot22
 from pytensor.tensor.blockwise import _squeeze_left
 from pytensor.tensor.elemwise import DimShuffle, Elemwise
 from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.extra_ops import broadcast_to, squeeze
 from pytensor.tensor.math import (
+    Dot,
     add,
     and_,
+    dot,
     eq,
     ge,
     gt,
@@ -2165,13 +2168,13 @@ class InplaceIncSubtensorOptimizer(InplaceGraphOptimizer):
         return new_node
 
     def apply(self, fgraph):
-        # An Alloc written to by several nodes, or already destroyed, is duplicated
+        # An Alloc(Empty) written to by several nodes, or already destroyed, is duplicated
         # so that each write goes to its own buffer in place: a fill is no dearer than a copy.
         for node in fgraph.toposort():
             if not isinstance(node.op, self.op) or node.op.inplace:
                 continue
             x = node.inputs[0]
-            if not isinstance(x.owner_op, Alloc):
+            if not isinstance(x.owner_op, Alloc | AllocEmpty):
                 continue
             writers = [
                 c
@@ -2275,11 +2278,8 @@ def local_overwritten_alloc_to_empty(fgraph, node):
             base = base.owner.inputs[0]
         else:
             break
-    if not (
-        base.owner is not None
-        and isinstance(base.owner.op, Alloc)
-        and len(fgraph.clients[base]) == 1
-    ):
+    # (equal Allocs are merged: this one may have other readers, which keep it)
+    if not (base.owner is not None and isinstance(base.owner.op, Alloc)):
         return None
     fill, *shape = base.owner.inputs
     if not all(n.op.set_instead_of_inc for n in chain):
@@ -2336,6 +2336,89 @@ def local_overwritten_alloc_to_empty(fgraph, node):
     copy_stack_trace(out, new_out)
     return [new_out]
 
+
+def _written_blocks(x, axis):
+    """The blocks of `x` if it is zeros incremented in slices along `axis`, each with
+    a `y` of the slice's shape: [((start, stop), y), ...]. None for anything else."""
+    blocks = []
+    while x.owner is not None and isinstance(x.owner.op, IncSubtensor):
+        node = x.owner
+        base, y, *index_variables = node.inputs
+        static_shape = base.type.shape
+        if node.op.set_instead_of_inc or None in static_shape:
+            return None
+        spans = [(0, length) for length in static_shape]
+        idxs = indices_from_subtensor(index_variables, node.op.idx_list)
+        for a, idx in enumerate(idxs):
+            if not isinstance(idx, slice):
+                return None
+            bounds = []
+            for bound in (idx.start, idx.stop, idx.step):
+                if bound is not None and not isinstance(bound, Constant):
+                    return None
+                bounds.append(None if bound is None else int(bound.data))
+            start, stop, step = slice(*bounds).indices(static_shape[a])
+            if step != 1 or stop <= start:
+                return None
+            spans[a] = (start, stop)
+        if any(
+            span != (0, length)
+            for a, (span, length) in enumerate(zip(spans, static_shape))
+            if a != axis
+        ):
+            return None
+        shape = tuple(stop - start for start, stop in spans)
+        if y.type.shape != shape:
+            return None
+        blocks.append((spans[axis], y))
+        x = base
+    if not blocks or x.owner is None or not isinstance(x.owner.op, Alloc):
+        return None
+    try:
+        if get_underlying_scalar_constant_value(x.owner.inputs[0], elemwise=False) != 0:
+            return None
+    except NotScalarConstantError:
+        return None
+    return blocks
+
+
+@node_rewriter([Dot, Dot22])
+def local_dot_of_written_blocks(fgraph, node):
+    """A matrix product with zeros that only some blocks were added to, along the axis
+    that is summed over, is the sum of the products with those blocks.
+
+    dot(inc_subtensor(zeros(n, m)[:, a:b], g), w) -> dot(g, w[a:b])
+
+    That is the gradient of `dot(x, w.T)[:, a:b]` with respect to `x`. The zeros and
+    most of the product are never computed.
+    """
+    a, b = node.inputs
+    if a.type.ndim != 2 or b.type.ndim != 2:
+        return None
+    terms = None
+    blocks = _written_blocks(a, axis=1)
+    if blocks is not None and len(blocks) <= 4:
+        terms = [dot(y, b[start:stop]) for (start, stop), y in blocks]
+    else:
+        blocks = _written_blocks(b, axis=0)
+        if blocks is not None and len(blocks) <= 4:
+            terms = [dot(a[:, start:stop], y) for (start, stop), y in blocks]
+    if terms is None:
+        return None
+    new_out = add(*terms) if len(terms) > 1 else terms[0]
+    out = node.outputs[0]
+    if new_out.type.dtype != out.type.dtype:
+        new_out = new_out.astype(out.type.dtype)
+    copy_stack_trace(out, new_out)
+    return [new_out]
+
+
+compile.optdb["specialize"].register(
+    "local_dot_of_written_blocks",
+    local_dot_of_written_blocks,
+    "llvm",
+    use_db_name_as_tag=False,
+)
 
 # for the LLVM backend for now
 compile.optdb["specialize"].register(
