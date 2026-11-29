@@ -791,3 +791,77 @@ def test_shared_scatter_fuses_into_one_loop():
     f = compare([g, a, w, i, j, t1, t2, t3], outs, vals)
     assert not any(s.startswith("AdvancedIncSubtensor") for s in steps(f))
     assert sum(s.startswith("FusedElemwise") for s in steps(f)) == 2
+
+
+def _all_fused(f):
+    from pytensor.link.llvm.dispatch.fused import fused_supported
+    from pytensor.tensor.rewriting.fused_elemwise import FusedElemwise
+
+    fused = [n for n in f.maker.fgraph.apply_nodes if isinstance(n.op, FusedElemwise)]
+    assert fused and all(fused_supported(n.op, n) for n in fused)
+    assert not any(s.startswith("Advanced") for s in steps(f))
+
+
+def test_fused_reads_through_several_nd_indices():
+    # index arrays on adjacent axes pick an element together; with several axes they
+    # broadcast against each other and take the place of the indexed axes
+    x, t = pt.matrix("x"), pt.tensor3("t")
+    xv, tv = rng.random((7, 5)), rng.random((7, 5, 4))
+    i, j = rng.integers(0, 7, 50), rng.integers(0, 5, 50)
+    k = rng.integers(-4, 4, 50)
+    i2, j2 = rng.integers(0, 7, (6, 1)), rng.integers(0, 5, (1, 8))
+    k2 = rng.integers(0, 4, (6, 8))
+    for out, inputs, values in [
+        (pt.exp(x[i, j]), [x], [xv]),
+        (pt.exp(t[i, j]), [t], [tv]),
+        (pt.exp(t[:, j, k]), [t], [tv]),
+        (pt.exp(t[i, j, 1]), [t], [tv]),
+        (pt.exp(x[i2, j2]), [x], [xv]),
+        (pt.exp(t[i2, j2]), [t], [tv]),
+        (pt.exp(t[i2, j2, k2]), [t], [tv]),
+        (pt.exp(t[:, j2, k2]), [t], [tv]),
+        (pt.exp(x[:, k2 % 5]), [x], [xv]),
+    ]:
+        _all_fused(compare(inputs, out, values))
+    # index arrays on axes that aren't adjacent move to the front: not fused
+    f = compare([t], pt.exp(t[i, :, k]), [tv], mode=LLVM)
+    assert not any(s.startswith("FusedElemwise") for s in steps(f))
+
+
+def test_fused_writes_through_several_nd_indices():
+    x, t, v = pt.matrix("x"), pt.tensor3("t"), pt.vector("v")
+    m, w, g = pt.matrix("m"), pt.matrix("w"), pt.matrix("g")
+    xv, tv = rng.random((7, 5)), rng.random((7, 5, 4))
+    vv, mv, wv, gv = (
+        rng.random(50),
+        rng.random((50, 4)),
+        rng.random((7, 50)),
+        rng.random((6, 8)),
+    )
+    i, j = rng.integers(0, 7, 50), rng.integers(0, 5, 50)
+    k = rng.integers(-4, 4, 50)
+    i2, j2 = rng.integers(0, 7, (6, 1)), rng.integers(0, 5, (1, 8))
+    k2 = rng.integers(0, 4, (6, 8))
+    for out, inputs, values in [
+        (x[i, j].inc(pt.exp(v)), [x, v], [xv, vv]),
+        (x[i, j].set(pt.exp(v)), [x, v], [xv, vv]),
+        (t[i, j].inc(pt.exp(m)), [t, m], [tv, mv]),
+        (t[:, j, k].inc(pt.exp(w)), [t, w], [tv, wv]),
+        (x[i2, j2].inc(pt.exp(g)), [x, g], [xv, gv]),
+        (t[i2, j2, k2].inc(pt.exp(g)), [t, g], [tv, gv]),
+        (t[i2, j2, k2].set(pt.exp(g)), [t, g], [tv, gv]),
+        (v[k2].inc(pt.exp(g)), [v, g], [vv, gv]),
+        (x[i, j].inc(pt.exp(t[i, j, 1]) * x[i, j]), [x, t], [xv, tv]),
+    ]:
+        _all_fused(compare(inputs, out, values))
+    # out of range along either axis
+    a, b = pt.lvector("a"), pt.lvector("b")
+    f = pytensor.function([x, v, a, b], x[a, b].inc(pt.exp(v)), mode=NO_FALLBACK)
+    for bad in ([0, 7], [0, 0]), ([0, 0], [5, 0]):
+        with pytest.raises(IndexError, match="index out of bounds"):
+            f(xv, vv[:2], *bad)
+    f = pytensor.function([x, a, b], pt.exp(x[a, b]), mode=NO_FALLBACK)
+    np.testing.assert_allclose(f(xv, [0, -1], [4, -5]), np.exp(xv[[0, -1], [4, -5]]))
+    for bad in ([0, 7], [0, 0]), ([0, 0], [5, 0]):
+        with pytest.raises(IndexError, match="index out of bounds"):
+            f(xv, *bad)
