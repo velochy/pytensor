@@ -617,6 +617,30 @@ def test_fused_elemwise_with_scalar_io_is_not_fused():
     assert not fused_supported(op, scalar_node)
 
 
+def test_fused_reads_share_source():
+    # one table read through several index arrays stays one fused loop
+    tab, idx = pt.matrix("tab"), pt.lvector("idx")
+    out = (tab[idx] + tab[idx % 7] + tab[idx % 3]).sum()
+    f = compare([tab, idx], out, [rng.random((35, 5)), rng.integers(0, 35, 100)])
+    assert not any(s.startswith("AdvancedSubtensor") for s in steps(f))
+
+
+def test_shared_gather_fuses_into_each_client():
+    # matrix factorization: U[i] and V[j] feed the prediction and both gradients
+    U, V, y = pt.matrix("U"), pt.matrix("V"), pt.vector("y")
+    i, j = pt.lvector("i"), pt.lvector("j")
+    loss = ((y - (U[i] * V[j]).sum(1)) ** 2).sum()
+    vals = [
+        rng.random((7, 3)),
+        rng.random((5, 3)),
+        rng.random(40),
+        rng.integers(0, 7, 40),
+        rng.integers(0, 5, 40),
+    ]
+    f = compare([U, V, y, i, j], [loss, *pytensor.grad(loss, [U, V])], vals)
+    assert not any(s.startswith("AdvancedSubtensor") for s in steps(f))
+
+
 def test_scan_sit_sot_mit_sot_nit_sot():
     x0 = pt.dscalar("x0")
     seq = pt.vector("seq")
@@ -740,3 +764,30 @@ def test_specify_shape_of_length_one():
     f = compare([x], pt.specify_shape(x, 1) * 2, [rng.random(1)])
     with pytest.raises(AssertionError, match="wrong length"):
         f(np.ones(2))
+
+
+def test_shared_scatter_fuses_into_one_loop():
+    # one value written into the tables of several factors: one loop reads it once;
+    # also a single write of a value no Elemwise computes
+    g, a, w = pt.matrix("g"), pt.matrix("a"), pt.matrix("w")
+    i, j = pt.lvector("i"), pt.lvector("j")
+    t1, t2, t3 = pt.matrix("t1"), pt.matrix("t2"), pt.tensor3("t3")
+    outs = [
+        pt.inc_subtensor(t1[i], g),
+        pt.inc_subtensor(t2[j], g),
+        pt.inc_subtensor(t3[i, j], g),
+        pt.inc_subtensor(t1[i], a @ w),
+    ]
+    vals = [
+        rng.random((300, 7)),
+        rng.random((300, 4)),
+        rng.random((4, 7)),
+        rng.integers(-5, 5, 300),
+        rng.integers(0, 6, 300),
+        rng.random((5, 7)),
+        rng.random((6, 7)),
+        rng.random((5, 6, 7)),
+    ]
+    f = compare([g, a, w, i, j, t1, t2, t3], outs, vals)
+    assert not any(s.startswith("AdvancedIncSubtensor") for s in steps(f))
+    assert sum(s.startswith("FusedElemwise") for s in steps(f)) == 2
